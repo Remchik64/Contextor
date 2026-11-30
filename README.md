@@ -166,6 +166,23 @@ python -m kernel.webapp --backend llamacpp \
 
 Открыть `http://localhost:5006` — справа панель памяти в реальном времени: заполнение окна, что запомнено, кнопка сжатия.
 
+### 5. Перенос памяти
+
+Память можно выгрузить папкой (рабочий стол, флешка) и восстановить на другой машине:
+
+```bash
+# выгрузить
+python -m kernel.export_cli export --ledger kernel/web.json --to ~/Desktop
+
+# проверить целостность после копирования
+python -m kernel.export_cli verify ~/Desktop/contextor-memory-20261130-152019
+
+# восстановить
+python -m kernel.export_cli import ~/Desktop/contextor-memory-... --ledger kernel/web.json
+```
+
+Каждый экспорт содержит контрольную сумму содержимого: повреждённая при копировании папка **не восстановится молча**, а сообщит, что сумма не совпала.
+
 Подробности, включая работу с движком на другой машине, — в [INSTALL.md](INSTALL.md).
 
 ---
