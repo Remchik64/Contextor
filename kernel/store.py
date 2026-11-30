@@ -59,6 +59,10 @@ class Store:
             "tier": f.tier,
             "has_action": f.has_action,
             "terms": list(f.terms),
+            # Связь «провал после правки» обязана переживать рестарт.
+            # Дефект: поле было в факте, но не в сериализации, и после
+            # перезапуска связь терялась (проверено: after='' после load).
+            "after": f.after,
         }
 
     @staticmethod
@@ -79,6 +83,7 @@ class Store:
             tier=d.get("tier", "warm"),
             has_action=bool(d.get("has_action", False)),
             terms=list(d.get("terms", [])),
+            after=d.get("after", ""),
         )
         return f
 

@@ -504,6 +504,35 @@ class TestFailureFeedback(unittest.TestCase):
             "← после", block, "связь правка-провал не дошла до промпта"
         )
 
+    def test_link_survives_restart(self):
+        """Связь «провал после правки» обязана переживать рестарт.
+
+        Дефект: поле after было в факте, но не в сериализации —
+        после save/load связь исчезала (проверено: after='' после load).
+        """
+        import tempfile
+        from pathlib import Path
+        from .store import Store
+
+        for i, (role, text) in enumerate(
+            [
+                ("assistant", "Правлю src/auth.py"),
+                ("tool", "FAILED test exit code: 1"),
+            ],
+            1,
+        ):
+            self.compactor.ingest({"role": role, "content": text}, turn=i)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "ledger.json"
+            store = Store(path)
+            store.save_snapshot(self.ledger)
+            restored = store.load(max_tokens=10_000)
+
+        linked = [f for f in restored.all() if f.after]
+        self.assertTrue(linked, "связь не пережила рестарт")
+        self.assertIn("src/auth.py", linked[0].after)
+
     def test_success_is_not_linked(self):
         """Успешный прогон не должен помечаться как провал."""
         turns = [
