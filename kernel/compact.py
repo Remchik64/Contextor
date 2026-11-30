@@ -56,11 +56,15 @@ class Compactor:
         verifier=None,
         dedup=None,
         summarizer=None,
+        block_share: float = 0.35,
     ) -> None:
         self.ledger = ledger
         self.budget = budget
         self.block_tokens = block_tokens
         self.keep_messages = keep_messages
+        # Потолок доли окна под блок памяти. 35% — компромисс:
+        # anchors получают гарантию, но история и ответ не вытесняются.
+        self.block_share = block_share
         # Верификатор, дедупликатор и конспект опциональны:
         # ядро работает и без моделей (мягкая деградация).
         self.verifier = verifier
@@ -134,10 +138,86 @@ class Compactor:
                     parts.append(f"- {f.kind} {loc}")
 
         block = "\n".join(parts)
-        # жёсткий бюджет блока: обрезаем по границе строки, не по символу
-        while self.budget.counter.count(block) > self.block_tokens and "\n" in block:
-            block = block.rsplit("\n", 1)[0]
-        return block
+        return self._fit_block(block)
+
+    def _fit_block(self, block: str) -> str:
+        """Уложить блок в бюджет, не теряя anchors.
+
+        Дефект, который это закрывает: обрезка с конца срезала anchors
+        вместе с шумом. Замер: 20 целей при лимите 200 → в блок попало 7,
+        потеряно 13 молча.
+
+        Правило: anchors священны. Если они сами не влезают в лимит,
+        лимит расширяется — лучше отдать токены цели, чем потерять её.
+        Остаток бюджета делится: significant → minor.
+        """
+        count = self.budget.counter.count
+        if count(block) <= self.block_tokens:
+            return block
+
+        # Жёсткий потолок: блок не может съесть окно целиком.
+        # Дефект, который это закрывает: 300 целей при окне 2048 дали блок
+        # 9085 токенов (444% окна) — модель не смогла бы ответить вообще.
+        # Потолок = 35% от доступного места под историю.
+        ceiling = max(
+            self.block_tokens,
+            int(self.budget.budget.history_limit * self.block_share),
+        )
+
+        lines = block.split("\n")
+        # Строки anchors — всё до первой пустой строки (разделителя секций).
+        keep: list[str] = []
+        rest: list[str] = []
+        in_head = True
+        for ln in lines:
+            if in_head and (ln.startswith("- ") or ln.startswith("[Memory")):
+                keep.append(ln)
+            else:
+                in_head = False
+                rest.append(ln)
+
+        head = "\n".join(keep)
+        head_tokens = count(head)
+
+        # anchors не влезают в свой лимит → поднимаем лимит до потолка,
+        # а если и потолка не хватает — режем anchors по одной строке с
+        # конца и явно сообщаем, сколько потеряно. Молча терять цель нельзя.
+        #
+        # Важно: лимит вычисляется ЛОКАЛЬНО и не пишется в self.block_tokens.
+        # Дефект, который это закрывает: мутация раздувала лимит навсегда
+        # (300 → 755 после 40 целей), и следующие лёгкие блоки получали
+        # право расти без нужды.
+        limit = self.block_tokens
+        if head_tokens > limit:
+            limit = min(head_tokens + 50, ceiling)
+
+        if head_tokens > limit:
+            anchor_lines = head.split("\n")
+            kept: list[str] = []
+            # первая строка — заголовок секции, его оставляем всегда
+            for ln in anchor_lines:
+                candidate = "\n".join(kept + [ln])
+                if count(candidate) > limit:
+                    break
+                kept.append(ln)
+            lost = max(0, len(anchor_lines) - len(kept))
+            head = "\n".join(kept)
+            if lost:
+                # видимая пометка, чтобы потеря не была молчаливой
+                head += f"\n- [усечено целей: {lost}]"
+            head_tokens = count(head)
+
+        # остаток распределяем жадно, пока влезает
+        out = head
+        for ln in rest:
+            if not ln.strip() and not out.endswith("\n\n"):
+                candidate = out + "\n\n"
+            else:
+                candidate = out + "\n" + ln
+            if count(candidate) > limit:
+                continue
+            out = candidate
+        return out
 
     def assemble(
         self, prefix: str, messages: list[dict], query: str = ""

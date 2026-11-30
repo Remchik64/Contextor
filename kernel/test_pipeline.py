@@ -341,5 +341,81 @@ class TestEndToEndRetention(unittest.TestCase):
             self.assertEqual(found[0].key, "src/kernel/core.py")
 
 
+class TestBlockBudget(unittest.TestCase):
+    """Бюджет блока памяти: anchors не теряются, окно не съедается.
+
+    Два проверенных дефекта:
+    1. 20 целей при лимите 200 → в блок попало 7, потеряно 13 молча.
+    2. 300 целей при окне 2048 → блок 9085 токенов (444% окна).
+    """
+
+    def setUp(self) -> None:
+        self.counter = HeuristicCounter()
+
+    def _make(self, block_tokens: int, num_ctx: int = 16384, reserve: int = 4096):
+        budget = BudgetManager(
+            self.counter, Budget(num_ctx=num_ctx, reserve_out=reserve)
+        )
+        ledger = Ledger(max_tokens=100_000)
+        compactor = Compactor(ledger, budget, block_tokens=block_tokens)
+        return compactor, ledger
+
+    def test_all_anchors_survive_block_overflow(self):
+        """Все цели обязаны дойти до модели, даже если не влезают в лимит."""
+        compactor, ledger = self._make(block_tokens=50)
+        for i in range(20):
+            ledger.upsert(
+                AddressedFact(
+                    kind="goal",
+                    key=f"цель_{i}",
+                    content=f"нужно реализовать модуль номер {i} для ядра памяти",
+                    first_turn=1,
+                )
+            )
+        block = compactor.build_block()
+        self.assertEqual(
+            block.count("цель_"), 20, "часть целей потеряна при переполнении блока"
+        )
+
+    def test_block_cannot_eat_whole_window(self):
+        """Блок не имеет права занять всё окно: модель не сможет ответить."""
+        compactor, ledger = self._make(block_tokens=300, num_ctx=2048, reserve=512)
+        for i in range(300):
+            ledger.upsert(
+                AddressedFact(
+                    kind="goal",
+                    key=f"цель_{i}",
+                    content=f"цель номер {i}: реализовать модуль ядра памяти для агента",
+                    first_turn=1,
+                )
+            )
+        block = compactor.build_block()
+        tokens = self.counter.count(block)
+        available = 2048 - 512
+        self.assertLessEqual(
+            tokens, available, f"блок {tokens} токенов съел окно ({available} доступно)"
+        )
+        self.assertIn(
+            "[усечено", block, "потеря целей должна быть видимой, а не молчаливой"
+        )
+
+    def test_block_limit_is_not_mutated(self):
+        """Лимит блока — константа, а не состояние, раздуваемое навсегда."""
+        compactor, ledger = self._make(block_tokens=200)
+        for i in range(20):
+            ledger.upsert(
+                AddressedFact(
+                    kind="goal",
+                    key=f"цель_{i}",
+                    content=f"модуль {i} для ядра памяти агента",
+                    first_turn=1,
+                )
+            )
+        compactor.build_block()
+        self.assertEqual(
+            compactor.block_tokens, 200, "лимит блока изменился после сборки"
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
