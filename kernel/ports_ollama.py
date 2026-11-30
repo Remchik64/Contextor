@@ -83,6 +83,30 @@ class Ollama:
             raise OllamaError("exact tokenizer unavailable and fallback disabled")
         return HeuristicCounter()
 
+    # ── эмбеддинги ───────────────────────────────────────────
+
+    def make_embedder(self, model: str = "nomic-embed-text", timeout: int = 30):
+        """Вернуть функцию embed(text) -> list[float] | None.
+
+        Нужна для гибридного поиска (recall) и дедупликации. Если модель
+        недоступна — возвращает функцию, которая отдаёт None: ядро
+        продолжает работать на лексике, а не падает (мягкая деградация).
+        """
+
+        def embed(text: str) -> list[float] | None:
+            try:
+                out = self._post(
+                    "/api/embeddings",
+                    {"model": model, "prompt": text[:512]},
+                    timeout=timeout,
+                )
+                vec = out.get("embedding")
+                return vec if isinstance(vec, list) and vec else None
+            except OllamaError:
+                return None
+
+        return embed
+
     # ── генерация ────────────────────────────────────────────
 
     def chat(

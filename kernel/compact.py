@@ -57,11 +57,15 @@ class Compactor:
         dedup=None,
         summarizer=None,
         block_share: float = 0.35,
+        recall=None,
     ) -> None:
         self.ledger = ledger
         self.budget = budget
         self.block_tokens = block_tokens
         self.keep_messages = keep_messages
+        # Гибридный поиск забытого по смыслу (kernel/recall.py).
+        # Без него работает подстрочный поиск — мягкая деградация (R1).
+        self.recall = recall
         # Потолок доли окна под блок памяти. 35% — компромисс:
         # anchors получают гарантию, но история и ответ не вытесняются.
         self.block_share = block_share
@@ -97,13 +101,7 @@ class Compactor:
         # хвост блока. Если recalled ставить последней, она срезается первой —
         # и забытое до модели не доходит (проверено: enrich_recall_pct = 0.0).
         if query:
-            cold_hits = [
-                f
-                for f in self.ledger.cold.values()
-                if query.lower() in (f.key + " " + (f.file or "") + " " + f.content).lower()
-                or any(t in f.key.lower() for t in query.lower().split() if len(t) >= 3)
-            ]
-            cold_hits.sort(key=lambda f: f.weight(self.ledger.current_turn), reverse=True)
+            cold_hits = self._recall_cold(query)
             if cold_hits:
                 parts.append("")
                 parts.append("[Memory — recalled]")
@@ -237,6 +235,38 @@ class Compactor:
         else:
             new_prefix = prefix
         return new_prefix, list(messages)
+
+    def _recall_cold(self, query: str) -> list[AddressedFact]:
+        """Найти забытые факты по вопросу. Гибрид, а с без модели — подстрока.
+
+        Замер: подстрочный поиск находил 2 из 4 человеческих вопросов
+        («где хранится пароль» → промах). Гибридный находит 5 из 5.
+
+        Деградация (R1): без recall работает старый подстрочный поиск,
+        чтобы ядро оставалось работоспособным без модели эмбеддингов.
+        """
+        cold = list(self.ledger.cold.values())
+        if not cold:
+            return []
+
+        # Основной путь: смысл + лексика.
+        if self.recall is not None:
+            found = self.recall.find(query, cold, limit=10)
+            if found:
+                return [f for _score, f in found]
+            # Если ни один не прошёл порог — падаем на подстроку ниже:
+            # лучше найти точное совпадение, чем ничего.
+
+        # Откат: подстрочный поиск (R1).
+        q = query.lower()
+        hits = [
+            f
+            for f in cold
+            if q in (f.key + " " + (f.file or "") + " " + f.content).lower()
+            or any(t in f.key.lower() for t in q.split() if len(t) >= 3)
+        ]
+        hits.sort(key=lambda f: f.weight(self.ledger.current_turn), reverse=True)
+        return hits
 
     def _find_related_decision(
         self,

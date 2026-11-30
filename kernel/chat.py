@@ -27,6 +27,8 @@ from .budget import Budget, BudgetManager
 from .compact import Compactor
 from .dedup import Deduplicator
 from .model import Ledger
+from .ports_ollama import Ollama
+from .recall import HybridRecall
 from .store import Store
 from .summarize import Summarizer
 from .verifier import Verifier
@@ -74,14 +76,26 @@ class ChatSession:
                 max_tokens=250, temperature=0.1,
             )
 
+        # Эмбеддинги для поиска по смыслу и дедупликации.
+        # Берём из Ollama независимо от выбранного движка: генератор может
+        # быть llama.cpp, а эмбеддер всё равно живёт в Ollama.
+        # Без Ollama embedder отдаёт None — ядро работает на лексике.
+        try:
+            self.embedder = Ollama().make_embedder("nomic-embed-text")
+        except Exception:
+            self.embedder = lambda _t: None
+
+        self.recall = HybridRecall(embed=self.embedder)
+
         self.compactor = Compactor(
             self.ledger,
             self.budget,
             block_tokens=block_tokens,
             keep_messages=4,
             verifier=Verifier(llm),
-            dedup=Deduplicator(lambda t: None),  # включить: nomic-embed-text
+            dedup=Deduplicator(self.embedder),
             summarizer=Summarizer(llm, max_words=60),
+            recall=self.recall,
         )
 
         self.prefix = SYSTEM
