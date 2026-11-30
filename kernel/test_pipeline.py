@@ -1,0 +1,345 @@
+"""Contextor Kernel — сквозной тест пайплайна.
+
+Проверяет то, что нельзя проверить по модулям: система держит нить
+через компакцию и рестарт.
+
+Запуск: python -m unittest kernel.test_pipeline -v
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from .budget import Budget, BudgetManager, HeuristicCounter
+from .compact import Compactor
+from .model import AddressedFact, Ledger
+from .store import Store
+
+
+class TestCompactionPipeline(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.budget = BudgetManager(
+            HeuristicCounter(),
+            Budget(num_ctx=1200, reserve_out=200),
+        )
+        self.ledger = Ledger(max_tokens=600)
+        self.compactor = Compactor(
+            self.ledger, self.budget, block_tokens=300, keep_messages=3
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _turn(self, i: int, text: str) -> dict:
+        return {"role": "user", "content": text}
+
+    def test_compaction_happens_when_budget_exceeded(self):
+        msgs = [
+            self._turn(i, f"Работаем с src/module_{i}.py, функция handler_{i}() " + "x" * 300)
+            for i in range(20)
+        ]
+        prefix, out, report = self.compactor.compact("system", msgs, turn=20)
+        self.assertIsNotNone(report, "компакция не сработала при переполнении")
+        self.assertLess(report.fill_after, self.budget.hard)
+        self.assertLess(report.fill_after, report.fill_before)
+        self.assertGreater(report.facts_absorbed, 0)
+
+    def test_addresses_survive_compaction(self):
+        """Главный тест: адрес из выброшенной истории остаётся в блоке."""
+        msgs = [
+            self._turn(i, f"Файл src/core/engine_{i}.py, класс Engine{i} " + "z" * 300)
+            for i in range(20)
+        ]
+        prefix, out, report = self.compactor.compact("system", msgs, turn=20)
+        self.assertIsNotNone(report)
+
+        # адрес из начала беседы (давно выброшен из окна)
+        block = self.compactor.build_block()
+        self.assertIn("engine_0.py", block, "адрес из выброшенной истории потерян")
+
+    def test_memory_does_not_grow_with_length(self):
+        """Размер блока ограничен сверху при любой длине сессии."""
+        sizes = []
+        for round_no in range(6):
+            msgs = [
+                self._turn(i, f"Шаг {round_no}.{i}: src/file_{round_no}_{i}.py " + "q" * 300)
+                for i in range(10)
+            ]
+            prefix, out, _ = self.compactor.compact(
+                "system", msgs, turn=round_no * 10 + 10, force=True
+            )
+            sizes.append(self.budget.counter.count(self.compactor.build_block()))
+        # Инвариант: блок не превышает лимит и стабилизируется (не растёт бесконечно).
+        self.assertLessEqual(max(sizes), 300, f"блок вырос выше лимита: {sizes}")
+        tail_sizes = sizes[-3:]
+        self.assertLessEqual(
+            max(tail_sizes) - min(tail_sizes), 5, f"блок не стабилизирован: {sizes}"
+        )
+
+    def test_anchor_never_lost_across_many_compactions(self):
+        self.ledger.anchor("goal", "project", "Ядро памяти Contextor", turn=0)
+        for round_no in range(10):
+            msgs = [
+                self._turn(i, f"src/tmp_{round_no}_{i}.py " + "w" * 400)
+                for i in range(15)
+            ]
+            self.compactor.compact("system", msgs, turn=round_no * 15 + 15, force=True)
+        goal = self.ledger.get("goal", "project")
+        self.assertIsNotNone(goal, "anchor потерян после 10 компакций")
+        self.assertIn("Contextor", goal.content)
+
+    def test_tool_cycle_not_broken_on_compaction(self):
+        msgs = [
+            self._turn(0, "a" * 500),
+            {"role": "assistant", "content": "calling", "tool_calls": [{"id": "1"}]},
+            {"role": "tool", "content": "result " + "r" * 300},
+        ]
+        prefix, out, _ = self.compactor.compact("system", msgs, turn=1, force=True)
+        roles = [m["role"] for m in out]
+        if "tool" in roles:
+            self.assertNotEqual(roles[0], "tool", "tool-результат без инициатора")
+            self.assertIn("assistant", roles)
+
+
+class TestAssembleAlwaysInjects(unittest.TestCase):
+    """Пункт 3: блок инжектируется КАЖДЫЙ ход, а не только при компакции.
+
+    Прогон при num_ctx=8192 дал 0 компакций — и память вообще не доходила
+    до модели (ответ main.py вместо src/kernel/core.py).
+    """
+
+    def test_assemble_injects_block_without_compaction(self):
+        budget = BudgetManager(HeuristicCounter(), Budget(num_ctx=8192, reserve_out=2048))
+        ledger = Ledger(max_tokens=400)
+        comp = Compactor(ledger, budget, block_tokens=250)
+
+        comp.ingest(
+            {"role": "user", "content": "Нужно реализовать src/kernel/core.py, функция run_loop"},
+            turn=1,
+        )
+
+        prefix, messages = comp.assemble("system", [{"role": "user", "content": "привет"}])
+
+        self.assertIn("Memory", prefix, "блок не инжектирован без компакции")
+        self.assertIn("core.py", prefix, "адрес не попал в промпт")
+        self.assertEqual(len(messages), 1)
+
+    def test_assemble_without_memory_keeps_prefix(self):
+        budget = BudgetManager(HeuristicCounter(), Budget(num_ctx=8192, reserve_out=2048))
+        ledger = Ledger(max_tokens=400)
+        comp = Compactor(ledger, budget, block_tokens=250)
+
+        prefix, messages = comp.assemble("system", [{"role": "user", "content": "x"}])
+        self.assertEqual(prefix, "system", "пустая память не должна менять prefix")
+
+
+class TestPrefixStability(unittest.TestCase):
+    """Инвариант видения: блок байт-идентичен между компакциями.
+
+    Если блок меняется сам по себе, ломается KV-кэш и каждый ход
+    платит полный prefill — это убивает единственное преимущество ядра.
+    """
+
+    def test_block_is_stable_without_new_facts(self):
+        budget = BudgetManager(HeuristicCounter(), Budget(num_ctx=2048, reserve_out=512))
+        ledger = Ledger(max_tokens=500)
+        comp = Compactor(ledger, budget, block_tokens=300)
+
+        for i in range(10):
+            comp.ingest(
+                {"role": "user", "content": f"src/stable/m_{i}.py функция fn_{i}"},
+                turn=i,
+            )
+
+        first = comp.build_block()
+        second = comp.build_block()
+        third = comp.build_block(query="")
+
+        self.assertEqual(first, second, "блок меняется без новых фактов — KV-кэш сломается")
+        self.assertEqual(first, third, "пустой query не должен менять блок")
+
+    def test_block_changes_only_after_new_fact(self):
+        budget = BudgetManager(HeuristicCounter(), Budget(num_ctx=2048, reserve_out=512))
+        ledger = Ledger(max_tokens=500)
+        comp = Compactor(ledger, budget, block_tokens=300)
+
+        comp.ingest({"role": "user", "content": "src/a/x.py функция alpha"}, turn=1)
+        before = comp.build_block()
+
+        comp.ingest({"role": "user", "content": "src/b/y.py функция beta"}, turn=2)
+        after = comp.build_block()
+
+        self.assertNotEqual(before, after, "новый факт обязан менять блок")
+        self.assertIn("beta", after)
+
+
+class TestEnrich(unittest.TestCase):
+    """ENRICH: забытое должно возвращаться в промпт по запросу.
+
+    Без этой ветки бенчмарк дал in_prompt_block_pct = 0.0 —
+    ровно та ошибка, что в старом коде (retrieve недостижим).
+    """
+
+    def test_cold_fact_appears_in_block_only_with_query(self):
+        budget = BudgetManager(HeuristicCounter(), Budget(num_ctx=2048, reserve_out=512))
+        ledger = Ledger(max_tokens=30)  # крошечный: всё уйдёт в холодный слой
+        comp = Compactor(ledger, budget, block_tokens=300)
+
+        for i in range(10):
+            comp.ingest(
+                {
+                    "role": "user",
+                    "content": f"Работаем с файлом src/module_{i}/handler_{i}.py, функция process_{i}",
+                },
+                turn=i,
+            )
+
+        self.assertGreater(len(ledger.cold), 0, "ничего не вытеснено — тест не воспроизводит сценарий")
+
+        block_without = comp.build_block()
+        self.assertNotIn("handler_0.py", block_without, "вытесненное не должно быть в блоке без запроса")
+
+        block_with = comp.build_block(query="handler_0")
+        self.assertIn("handler_0.py", block_with, "ENRICH не вернул забытый адрес в промпт")
+        self.assertIn("recalled", block_with)
+
+    def test_enrich_respects_block_budget(self):
+        budget = BudgetManager(HeuristicCounter(), Budget(num_ctx=2048, reserve_out=512))
+        ledger = Ledger(max_tokens=20)
+        comp = Compactor(ledger, budget, block_tokens=60)
+        for i in range(40):
+            comp.ingest(
+                {"role": "user", "content": f"src/many/m_{i}.py функция fn_{i}"},
+                turn=i,
+            )
+        block = comp.build_block(query="m_1")
+        self.assertLessEqual(
+            budget.counter.count(block), 60, "ENRICH раздул блок выше лимита"
+        )
+
+
+class TestPersistencePipeline(unittest.TestCase):
+    """Рестарт не должен терять память, включая не-ASCII."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "ledger.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_restart_preserves_cyrillic(self):
+        store = Store(self.path)
+        led = Ledger(max_tokens=10_000)
+        led.anchor("goal", "g", "Реализовать ядро памяти Contextor", turn=1)
+        led.upsert(
+            AddressedFact(kind="file", key="src/модуль.py", content="обработчик событий"),
+            turn=2,
+        )
+        for f in led.all():
+            store.append(f, turn=led.current_turn)
+        store.save_snapshot(led)
+
+        restored = store.load(max_tokens=10_000)
+        self.assertEqual(restored.size(), 2)
+        goal = restored.get("goal", "g")
+        self.assertIsNotNone(goal)
+        self.assertEqual(goal.content, "Реализовать ядро памяти Contextor")
+        self.assertIsNotNone(restored.get("file", "src/модуль.py"))
+
+    def test_journal_replays_after_snapshot(self):
+        store = Store(self.path)
+        led = Ledger(max_tokens=10_000)
+        f1 = AddressedFact(kind="file", key="a.py", content="v1")
+        led.upsert(f1, turn=1)
+        store.append(f1, turn=1)
+        store.save_snapshot(led)
+
+        # после снапшота появился новый факт (только в журнале)
+        f2 = AddressedFact(kind="file", key="b.py", content="new")
+        led.upsert(f2, turn=2)
+        store.append(f2, turn=2)
+
+        restored = store.load(max_tokens=10_000)
+        self.assertIsNotNone(restored.get("file", "a.py"))
+        self.assertIsNotNone(restored.get("file", "b.py"), "журнал не доигран")
+
+    def test_corrupted_journal_line_is_skipped(self):
+        store = Store(self.path)
+        led = Ledger(max_tokens=10_000)
+        f = AddressedFact(kind="file", key="ok.py", content="fine")
+        led.upsert(f, turn=1)
+        store.append(f, turn=1)
+        with open(store.journal_path, "a", encoding="utf-8") as fh:
+            fh.write("{это не json\n")
+        restored = store.load(max_tokens=10_000)
+        self.assertIsNotNone(restored.get("file", "ok.py"), "битая строка убила журнал")
+
+    def test_atomic_snapshot_has_no_partial_file(self):
+        store = Store(self.path)
+        led = Ledger(max_tokens=10_000)
+        led.upsert(AddressedFact(kind="file", key="x.py", content="x"), turn=1)
+        store.save_snapshot(led)
+        self.assertFalse(
+            Path(str(store.snapshot_path) + ".tmp").exists(), "временный файл не убран"
+        )
+
+
+class TestEndToEndRetention(unittest.TestCase):
+    """Метрика, которую можно честно измерить: удержание адреса после M сжатий."""
+
+    def test_retention_after_many_compactions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "ledger.json")
+            budget = BudgetManager(HeuristicCounter(), Budget(num_ctx=1500, reserve_out=300))
+            ledger = Ledger(max_tokens=800)
+            compactor = Compactor(ledger, budget, block_tokens=400, keep_messages=3)
+
+            # Реальный цикл: каждый ход → ingest, при переполнении → compact.
+            control = {
+                "role": "user",
+                "content": "Главный файл src/kernel/core.py, функция run_loop()",
+            }
+            compactor.ingest(control, turn=0)
+            history = [control]
+
+            for round_no in range(12):
+                for i in range(12):
+                    m = {
+                        "role": "user",
+                        "content": f"round {round_no} noise {i}: src/tmp_{round_no}_{i}.py "
+                        + "n" * 400,
+                    }
+                    history.append(m)
+                    compactor.ingest(m, turn=round_no * 12 + i + 1)
+                prefix, history, _ = compactor.compact(
+                    "system", history, turn=round_no * 12 + 12
+                )
+
+            for f in ledger.all():
+                store.append(f, turn=ledger.current_turn)
+            store.save_snapshot(ledger)
+
+            # рестарт
+            restored = store.load(max_tokens=800)
+            all_keys = [f.key for f in restored.all()] + [
+                f.key for f in restored.cold.values()
+            ]
+            self.assertIn(
+                "src/kernel/core.py",
+                all_keys,
+                "контрольный адрес не пережил 12 компакций и рестарт",
+            )
+
+            # Главное: забытое достаётся по адресу (это и есть механизм восстановления)
+            found = restored.search("kernel/core.py")
+            self.assertTrue(found, "адрес не находится поиском после рестарта")
+            self.assertEqual(found[0].key, "src/kernel/core.py")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

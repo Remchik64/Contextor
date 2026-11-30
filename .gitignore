@@ -1,0 +1,30 @@
+# ── Python ──────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# ── Данные памяти: содержимое бесед, НЕ публиковать ─────
+*.jsonl
+*.snapshot.json
+kernel/*.json
+!kernel/bench_retention.json
+
+# ── Токенизаторы: 27 МБ, скачиваются скриптом ───────────
+kernel/tokenizers/*.json
+!kernel/tokenizers/.gitkeep
+
+# ── Локальные артефакты прогонов ────────────────────────
+*.log
+*.tmp
+
+# ── Редакторы и ОС ──────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ── Agent Zero: служебные данные проекта, не публиковать ─
+.a0proj/

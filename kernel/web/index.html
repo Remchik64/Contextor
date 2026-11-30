@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contextor</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #151b23;
+    --panel-2: #1b232d;
+    --line: #252d38;
+    --text: #e6edf3;
+    --muted: #8695a4;
+    --accent: #6ee7d5;
+    --accent-dim: #2b5f58;
+    --warn: #e3b341;
+    --err: #f2777a;
+    --ok: #7ee787;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 15px/1.55 ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  }
+  .app { display: grid; grid-template-columns: 1fr 340px; height: 100vh; }
+
+  /* основная колонка */
+  .main { display: flex; flex-direction: column; min-width: 0; }
+  header {
+    display: flex; align-items: baseline; gap: 12px;
+    padding: 14px 22px; border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  header h1 {
+    margin: 0; font-size: 14px; font-weight: 600;
+    letter-spacing: .16em; text-transform: uppercase;
+  }
+  header .model {
+    color: var(--muted); font-size: 12px;
+    font-family: ui-monospace, Menlo, monospace;
+  }
+  header .turn { margin-left: auto; font-size: 12px; color: var(--muted); }
+
+  .thread {
+    flex: 1; overflow-y: auto; padding: 22px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .msg { display: flex; flex-direction: column; gap: 5px; max-width: 78ch; }
+  .msg .who {
+    font-size: 11px; letter-spacing: .12em; text-transform: uppercase;
+    color: var(--muted);
+  }
+  .msg .body {
+    padding: 12px 15px; border-radius: 10px;
+    background: var(--panel); border: 1px solid var(--line);
+    white-space: pre-wrap; word-wrap: break-word;
+  }
+  .msg.me { align-self: flex-end; align-items: flex-end; }
+  .msg.me .body { background: var(--panel-2); border-color: var(--accent-dim); }
+  .msg.sys .body {
+    background: transparent; border-style: dashed;
+    color: var(--muted); font-size: 13px;
+  }
+  .msg .meta {
+    font-size: 11px; color: var(--muted);
+    font-family: ui-monospace, Menlo, monospace;
+  }
+
+  /* ввод */
+  .composer {
+    display: flex; gap: 10px; padding: 14px 22px 18px;
+    border-top: 1px solid var(--line); background: var(--panel);
+  }
+  textarea {
+    flex: 1; resize: none; min-height: 46px; max-height: 180px;
+    padding: 12px 14px; border-radius: 10px;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--line); font: inherit; outline: none;
+  }
+  textarea:focus { border-color: var(--accent-dim); }
+  button {
+    padding: 0 18px; border-radius: 10px; cursor: pointer;
+    background: var(--accent); color: #07120f;
+    border: none; font: inherit; font-weight: 600;
+  }
+  button:disabled { opacity: .45; cursor: default; }
+  button.ghost {
+    width: 100%; padding: 9px 12px;
+    background: transparent; color: var(--text);
+    border: 1px solid var(--line); font-weight: 400;
+  }
+  button.ghost:hover { border-color: var(--accent-dim); }
+
+  /* панель памяти */
+  aside {
+    border-left: 1px solid var(--line); background: var(--panel);
+    min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    scrollbar-width: thin; scrollbar-color: #303a46 transparent;
+  }
+  aside::-webkit-scrollbar { width: 8px; }
+  aside::-webkit-scrollbar-thumb {
+    background: #303a46; border-radius: 4px;
+    border: 2px solid var(--panel);
+  }
+  aside::-webkit-scrollbar-thumb:hover { background: #3d4a58; }
+
+  /* сворачиваемые секции: нативный <details>, без JS */
+  .block {
+    border-bottom: 1px solid var(--line);
+  }
+  .block > summary {
+    display: flex; align-items: center; gap: 8px;
+    padding: 12px 18px; cursor: pointer; user-select: none;
+    font-size: 10px; font-weight: 600;
+    letter-spacing: .16em; text-transform: uppercase;
+    color: var(--muted); list-style: none;
+    transition: color .15s, background .15s;
+  }
+  .block > summary::-webkit-details-marker { display: none; }
+  .block > summary:hover { color: var(--text); background: var(--panel-2); }
+  .block > summary::before {
+    content: "";
+    width: 0; height: 0;
+    border-left: 5px solid currentColor;
+    border-top: 4px solid transparent;
+    border-bottom: 4px solid transparent;
+    transition: transform .18s;
+    transform: rotate(0deg);
+  }
+  .block[open] > summary::before { transform: rotate(90deg); }
+  .block > summary .badge {
+    margin-left: auto; font-size: 11px; font-weight: 400;
+    letter-spacing: 0; text-transform: none;
+    font-family: ui-monospace, Menlo, monospace; color: var(--muted);
+  }
+  .section { padding: 0 18px 16px; }
+  .block .section > :first-child { margin-top: 0; }
+
+  /* шкала окна */
+  .window-scale {
+    height: 10px; border-radius: 5px; overflow: hidden;
+    background: var(--bg); display: flex;
+    border: 1px solid var(--line);
+  }
+  .window-scale i {
+    display: block; height: 100%; transition: width .35s;
+  }
+  .fill-history { background: var(--accent); }
+  .fill-notes { background: #4a9e88; }
+  .fill-reserve { background: #3a444f; }
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 10px;
+    margin-top: 8px; font-size: 11px; color: var(--muted);
+  }
+  .legend span { display: flex; align-items: center; gap: 5px; }
+  .legend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  .pct {
+    display: flex; justify-content: space-between; align-items: baseline;
+    margin-bottom: 6px;
+  }
+  .pct .big { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .pct .small { font-size: 11px; color: var(--muted); }
+
+  .rows { display: grid; gap: 7px; }
+  .row { display: flex; justify-content: space-between; font-size: 13px; }
+  .row .k { color: var(--muted); }
+  .row .v { font-family: ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; }
+
+  .hint {
+    margin-top: 8px; font-size: 11px; line-height: 1.45; color: var(--muted);
+  }
+  .hint b { color: var(--text); font-weight: 500; }
+
+  /* адреса: свой скролл, чтобы не растягивать панель */
+  .facts {
+    max-height: 280px; overflow-y: auto; padding-right: 4px;
+    scrollbar-width: thin; scrollbar-color: #303a46 transparent;
+  }
+  .facts::-webkit-scrollbar { width: 6px; }
+  .facts::-webkit-scrollbar-thumb {
+    background: #303a46; border-radius: 3px;
+  }
+  .fact {
+    display: flex; gap: 8px; padding: 6px 0;
+    border-bottom: 1px dashed var(--line); font-size: 12px;
+    font-family: ui-monospace, Menlo, monospace;
+  }
+  .fact .tag {
+    color: var(--accent); min-width: 54px; font-size: 10px;
+    letter-spacing: .06em; padding-top: 2px;
+  }
+  .fact .key { word-break: break-all; }
+  .fact.cold .tag { color: var(--warn); }
+  .empty { color: var(--muted); font-size: 12px; }
+
+  .toast {
+    position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+    padding: 10px 16px; border-radius: 8px;
+    background: var(--panel-2); border: 1px solid var(--accent-dim);
+    font-size: 13px; opacity: 0; pointer-events: none;
+    transition: opacity .25s;
+  }
+  .toast.show { opacity: 1; }
+
+  @media (max-width: 900px) {
+    .app { grid-template-columns: 1fr; }
+    aside { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="main">
+    <header>
+      <h1>Contextor</h1>
+      <span class="model" id="modelLabel">—</span>
+      <span class="turn" id="turnLabel">ход 0</span>
+    </header>
+
+    <div class="thread" id="thread">
+      <div class="msg sys">
+        <div class="body">Напишите сообщение. Ядро разберёт его по именам файлов и функций,
+сохранит в память и передаст модели вместе с тем, что уже известно.</div>
+      </div>
+    </div>
+
+    <div class="composer">
+      <textarea id="input" placeholder="Спросите что-нибудь… Enter — отправить"></textarea>
+      <button id="send">Отправить</button>
+    </div>
+  </div>
+
+  <aside>
+    <details class="block" open>
+      <summary>Окно разговора <span class="badge" id="badgeFill">0%</span></summary>
+      <div class="section">
+        <div class="pct">
+          <span class="big" id="fillPct">0%</span>
+          <span class="small" id="fillNums">0 / 2048</span>
+        </div>
+        <div class="window-scale" title="Как распределено место в окне">
+          <i class="fill-history" id="barHistory" style="width:0"></i>
+          <i class="fill-notes" id="barNotes" style="width:0"></i>
+          <i class="fill-reserve" id="barReserve" style="width:0"></i>
+        </div>
+        <div class="legend">
+          <span><i style="background:var(--accent)"></i><em id="legendHistory">разговор 0</em></span>
+          <span><i style="background:#4a9e88"></i><em id="legendNotes">заметки 0</em></span>
+          <span><i style="background:#3a444f"></i><em id="legendReserve">на ответ 0</em></span>
+        </div>
+        <div class="hint" id="fillHint"></div>
+      </div>
+    </details>
+
+    <details class="block" open>
+      <summary>Сжатие <span class="badge" id="badgeCompactions">0</span></summary>
+      <div class="section">
+        <div class="rows">
+          <div class="row"><span class="k">Сжатий было</span><span class="v" id="mCompactions">0</span></div>
+          <div class="row"><span class="k">Сообщений в окне</span><span class="v" id="mMessages">0</span></div>
+        </div>
+        <button class="ghost" id="compactBtn" style="margin-top:10px">Сжать разговор сейчас</button>
+        <div class="hint">Сожмёт историю: старое перескажется в заметку, короткий хвост останется.</div>
+      </div>
+    </details>
+
+    <details class="block" open>
+      <summary>Что модель помнит <span class="badge" id="badgeFacts">0</span></summary>
+      <div class="section">
+        <div class="rows">
+          <div class="row"><span class="k">В работе</span><span class="v" id="mHot">0</span></div>
+          <div class="row"><span class="k">В запасе</span><span class="v" id="mCold">0</span></div>
+          <div class="row"><span class="k">Заметки, токенов</span><span class="v" id="mBlock">0</span></div>
+        </div>
+        <div class="hint">«В работе» — попадает в каждый запрос. «В запасе» — достаётся по имени, когда нужно.</div>
+      </div>
+    </details>
+
+    <details class="block" open>
+      <summary>Сохранённые имена <span class="badge" id="badgeNames">0</span></summary>
+      <div class="section" style="padding-bottom:8px">
+        <div class="facts" id="facts"><div class="empty">пока пусто</div></div>
+      </div>
+    </details>
+  </aside>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const thread = $('thread');
+const input = $('input');
+const sendBtn = $('send');
+const BLOCK_MAX = 300;
+
+const KIND_RU = {
+  file: 'файл', symbol: 'функция', goal: 'цель', decision: 'решение',
+  contract: 'правило', error: 'ошибка', tool: 'команда', note: 'заметка',
+};
+
+function fmt(n) { return new Intl.NumberFormat('ru-RU').format(n); }
+
+function addMsg(who, text) {
+  const wrap = document.createElement('div');
+  wrap.className = 'msg ' + who;
+  const label = document.createElement('div');
+  label.className = 'who';
+  label.textContent = who === 'me' ? 'вы' : who === 'sys' ? 'система' : 'модель';
+  const body = document.createElement('div');
+  body.className = 'body';
+  body.textContent = text;
+  wrap.append(label, body);
+  thread.append(wrap);
+  thread.scrollTop = thread.scrollHeight;
+  return wrap;
+}
+
+function toast(text) {
+  const t = $('toast');
+  t.textContent = text;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2600);
+}
+
+function renderWindow(w) {
+  if (!w) return;
+  const pct = Math.round((w.fill || 0) * 100);
+  $('fillPct').textContent = pct + '%';
+  $('fillNums').textContent = `${fmt(w.used_tokens)} / ${fmt(w.limit_tokens)} ток.`;
+
+  // Три сегмента: разговор + заметки + резерв на ответ.
+  const limit = Math.max(1, w.limit_tokens);
+  const history = Math.max(0, w.history_tokens || 0);
+  const notes = Math.max(0, w.block_tokens || 0);
+  const reserve = Math.max(0, w.reserve_tokens || 0);
+
+  const histShare = Math.max(0, Math.min(100, (history / limit) * 100));
+  const notesShare = Math.max(0, Math.min(100, (notes / limit) * 100));
+  const reserveShare = Math.max(0, Math.min(100, (reserve / limit) * 100));
+
+  $('barHistory').style.width = histShare + '%';
+  $('barNotes').style.width = notesShare + '%';
+  $('barReserve').style.width = reserveShare + '%';
+
+  $('legendHistory').textContent = 'разговор ' + fmt(history);
+  $('legendNotes').textContent = 'заметки ' + fmt(notes);
+  $('legendReserve').textContent = 'на ответ ' + fmt(reserve);
+
+  const free = w.free_tokens;
+  const willAt = Math.round((w.will_compact_at || 0.85) * 100);
+  let hint;
+  if (pct >= willAt) {
+    hint = `Окно почти заполнено — при следующем сообщении разговор сожмётся автоматически.`;
+  } else {
+    const left = Math.max(0, Math.round((willAt - pct) / 100 * limit));
+    hint = `До автосжатия ещё ~${fmt(left)} ток. Свободно ${fmt(free)}.`;
+  }
+  $('fillHint').textContent = hint;
+}
+
+function renderState(st) {
+  $('modelLabel').textContent = st.model;
+  $('turnLabel').textContent = 'ход ' + fmt(st.turn);
+
+  renderWindow(st.window);
+
+  $('mCompactions').textContent = fmt(st.compactions || 0);
+  $('mMessages').textContent = fmt(st.window ? st.window.messages : st.history_messages);
+  $('mHot').textContent = fmt(st.ledger_hot);
+  $('mCold').textContent = fmt(st.ledger_cold);
+  $('mBlock').textContent = fmt(st.block_tokens);
+
+  // Бейджи в заголовках: свёрнутый блок показывает главное число.
+  const fillPct = Math.round(((st.window && st.window.fill) || 0) * 100);
+  $('badgeFill').textContent = fillPct + '%';
+  $('badgeFill').style.color = fillPct >= 85 ? 'var(--warn)' : '';
+  $('badgeCompactions').textContent = fmt(st.compactions || 0);
+  $('badgeFacts').textContent = fmt(st.ledger_hot) + ' / ' + fmt(st.ledger_cold);
+  $('badgeNames').textContent = fmt((st.facts || []).length);
+
+  const box = $('facts');
+  if (!st.facts || !st.facts.length) {
+    box.innerHTML = '<div class="empty">пока пусто</div>';
+    return;
+  }
+  box.innerHTML = '';
+  for (const f of st.facts) {
+    const row = document.createElement('div');
+    row.className = 'fact' + (f.tier === 'cold' ? ' cold' : '');
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = KIND_RU[f.kind] || f.kind;
+    const key = document.createElement('span');
+    key.className = 'key';
+    key.textContent = f.key;
+    row.append(tag, key);
+    box.append(row);
+  }
+}
+
+async function loadState() {
+  const r = await fetch('/api/state');
+  renderState(await r.json());
+}
+
+async function submit() {
+  const text = input.value.trim();
+  if (!text) return;
+  sendBtn.disabled = true;
+  input.value = '';
+  addMsg('me', text);
+
+  const pending = addMsg('ai', 'думаю…');
+  pending.querySelector('.body').style.color = 'var(--muted)';
+
+  try {
+    const r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: text }),
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      pending.querySelector('.body').textContent = 'ошибка: ' + (data.error || r.status);
+      pending.querySelector('.body').style.color = 'var(--err)';
+      return;
+    }
+    pending.querySelector('.body').textContent = data.reply;
+    pending.querySelector('.body').style.color = '';
+
+    const s = data.stats;
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = `${s.elapsed_sec}s · заметки ${s.block_tokens} ток.` +
+      (s.compacted ? ' · разговор сжат' : '');
+    pending.append(meta);
+
+    renderState(data.state);
+  } catch (e) {
+    pending.querySelector('.body').textContent = 'сеть: ' + e.message;
+    pending.querySelector('.body').style.color = 'var(--err)';
+  } finally {
+    sendBtn.disabled = false;
+    input.focus();
+  }
+}
+
+async function compactNow() {
+  const btn = $('compactBtn');
+  btn.disabled = true;
+  btn.textContent = 'сжимаю…';
+  try {
+    const r = await fetch('/api/compact', { method: 'POST' });
+    const data = await r.json();
+    if (!r.ok) {
+      toast('ошибка: ' + (data.error || r.status));
+      return;
+    }
+    if (data.happened) {
+      const b = data.before, a = data.after;
+      toast(`Разговор сжат: ${b.messages} → ${a.messages} сообщений, окно ${Math.round(b.fill*100)}% → ${Math.round(a.fill*100)}%`);
+    } else {
+      toast('Сжимать пока нечего');
+    }
+    renderState(data.state);
+  } catch (e) {
+    toast('сеть: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Сжать разговор сейчас';
+  }
+}
+
+sendBtn.addEventListener('click', submit);
+$('compactBtn').addEventListener('click', compactNow);
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+});
+input.addEventListener('input', () => {
+  input.style.height = 'auto';
+  input.style.height = Math.min(180, input.scrollHeight) + 'px';
+});
+
+loadState().catch(() => {});
+setInterval(() => loadState().catch(() => {}), 5000);
+input.focus();
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "addresses": 50,
+  "compactions": 20,
+  "num_ctx": 2048,
+  "ledger_tokens": 150,
+  "after_ingest_total": 100,
+  "hot_in_ledger_pct": 0.0,
+  "in_prompt_block_pct": 0.0,
+  "enrich_recall_pct": 100.0,
+  "searchable_pct": 100.0,
+  "found_paths_pct": 100.0,
+  "found_symbols_pct": 100.0,
+  "after_restart_paths_pct": 100.0,
+  "after_restart_symbols_pct": 100.0,
+  "baseline_pct": 0.0,
+  "note": "baseline = без памяти адрес уходит из окна после 1-й компакции"
+}
