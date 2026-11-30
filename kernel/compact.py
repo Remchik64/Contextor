@@ -142,6 +142,11 @@ class Compactor:
                 # Проверено тестом: в блоке был только ключ «note summary turn 10».
                 if f.kind == "note":
                     parts.append(f"- {f.kind}: {f.content}")
+                elif f.after:
+                    # Связь видна модели: «этот провал после той правки».
+                    # Без рендера связь существовала бы в ledger, но не
+                    # доходила до промпта (класс дефектов, что уже ловили).
+                    parts.append(f"- {f.kind} {loc} ← после {f.after}")
                 else:
                     parts.append(f"- {f.kind} {loc}")
 
@@ -347,8 +352,32 @@ class Compactor:
                     if answer.is_contradiction:
                         self.contradictions_found += 1
                     continue
+            # Обратная связь «правка → результат»: ошибка или провал
+            # привязываются к последней правке файла. Без этого модель
+            # видела правку и падение теста как два несвязанных факта.
+            if fact.kind in {"error", "tool"} and self._looks_like_failure(fact):
+                edited = self._last_edited()
+                if edited is not None:
+                    fact.after = f"{edited.kind}:{edited.key}"
             self.ledger.upsert(fact, turn=turn)
         return len(res.facts)
+
+    @staticmethod
+    def _looks_like_failure(fact: AddressedFact) -> bool:
+        """Провал ли это: ошибка или ненулевой код возврата."""
+        if fact.kind == "error":
+            return True
+        if fact.key.startswith("exit="):
+            return not fact.key.startswith("exit=0")
+        return False
+
+    def _last_edited(self) -> AddressedFact | None:
+        """Последний файл/символ, с которым работали (has_action)."""
+        edited = [f for f in self.ledger.all() if f.has_action]
+        if not edited:
+            return None
+        edited.sort(key=lambda f: (f.last_turn, f.seen_count), reverse=True)
+        return edited[0]
 
     # ── поглощение выброшенного ──────────────────────────────
 

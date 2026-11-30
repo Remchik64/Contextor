@@ -459,5 +459,63 @@ class TestBlockBudget(unittest.TestCase):
         )
 
 
+class TestFailureFeedback(unittest.TestCase):
+    """Обратная связь «правка → результат»: модель видит, что сломалось.
+
+    Дефект: правка файла и падение теста лежали в памяти раздельно,
+    и агент не видел, что тест ломает именно его изменение.
+    """
+
+    def setUp(self) -> None:
+        self.counter = HeuristicCounter()
+        self.budget = BudgetManager(
+            self.counter, Budget(num_ctx=4096, reserve_out=1024)
+        )
+        self.ledger = Ledger(max_tokens=10_000)
+        self.compactor = Compactor(self.ledger, self.budget, block_tokens=500)
+
+    def test_failure_links_to_last_edit(self):
+        turns = [
+            ("assistant", "Правлю src/auth.py, функция validate_password."),
+            ("tool", "FAILED tests/test_auth.py exit code: 1"),
+        ]
+        for i, (role, text) in enumerate(turns, 1):
+            self.compactor.ingest({"role": role, "content": text}, turn=i)
+
+        failures = [f for f in self.ledger.all() if f.after]
+        self.assertTrue(failures, "провал не связан с правкой")
+        self.assertIn(
+            "src/auth.py",
+            failures[0].after,
+            f"провал связан не с той правкой: {failures[0].after}",
+        )
+
+    def test_link_reaches_prompt(self):
+        """Связь обязана дойти до промпта, а не остаться в ledger."""
+        turns = [
+            ("assistant", "Правлю src/auth.py"),
+            ("tool", "FAILED test exit code: 1"),
+        ]
+        for i, (role, text) in enumerate(turns, 1):
+            self.compactor.ingest({"role": role, "content": text}, turn=i)
+
+        block = self.compactor.build_block()
+        self.assertIn(
+            "← после", block, "связь правка-провал не дошла до промпта"
+        )
+
+    def test_success_is_not_linked(self):
+        """Успешный прогон не должен помечаться как провал."""
+        turns = [
+            ("assistant", "Правлю src/auth.py"),
+            ("tool", "все тесты прошли exit code: 0"),
+        ]
+        for i, (role, text) in enumerate(turns, 1):
+            self.compactor.ingest({"role": role, "content": text}, turn=i)
+
+        block = self.compactor.build_block()
+        self.assertNotIn("exit=0 ← после", block, "успех помечен как провал")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
