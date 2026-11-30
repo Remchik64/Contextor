@@ -2,7 +2,7 @@
   "addresses": 50,
   "compactions": 20,
   "num_ctx": 2048,
-  "ledger_tokens": 150,
+  "ledger_tokens": 600,
   "after_ingest_total": 100,
   "hot_in_ledger_pct": 0.0,
   "in_prompt_block_pct": 0.0,
