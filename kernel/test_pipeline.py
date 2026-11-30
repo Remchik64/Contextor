@@ -399,6 +399,48 @@ class TestBlockBudget(unittest.TestCase):
             "[усечено", block, "потеря целей должна быть видимой, а не молчаливой"
         )
 
+    def test_important_anchor_survives_truncation(self):
+        """При усечении выживают значимые цели, а не первые по алфавиту.
+
+        Дефект: сортировка (kind, key) сохраняла случайные цели.
+        Замер: при 40 целях выживало 17 произвольных, важная терялась.
+        """
+        budget = BudgetManager(
+            self.counter, Budget(num_ctx=600, reserve_out=100)
+        )
+        ledger = Ledger(max_tokens=10_000)
+        compactor = Compactor(ledger, budget, block_tokens=120)
+
+        # важная цель: упоминалась 10 раз — вес растёт
+        for t in range(1, 11):
+            ledger.upsert(
+                AddressedFact(
+                    kind="goal",
+                    key="ВАЖНАЯ_цель",
+                    content="ядро памяти для агента",
+                    first_turn=t,
+                ),
+                turn=t,
+            )
+        # шум: по одному упоминанию, но по алфавиту идёт первым
+        for i in range(40):
+            ledger.upsert(
+                AddressedFact(
+                    kind="goal",
+                    key=f"ааа_шум_{i:02d}",
+                    content=f"шум номер {i} описание цели проекта",
+                    first_turn=1,
+                ),
+                turn=1,
+            )
+
+        block = compactor.build_block()
+        self.assertIn(
+            "goal/ВАЖНАЯ_цель",
+            block,
+            "значимая цель вытеснена алфавитным шумом при усечении",
+        )
+
     def test_block_limit_is_not_mutated(self):
         """Лимит блока — константа, а не состояние, раздуваемое навсегда."""
         compactor, ledger = self._make(block_tokens=200)

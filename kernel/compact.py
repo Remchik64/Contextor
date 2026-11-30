@@ -89,7 +89,17 @@ class Compactor:
         (бенчмарк показал in_prompt_block_pct = 0.0 без этой ветки).
         """
         anchors = [f for f in self.ledger.all() if f.is_anchor]
-        anchors.sort(key=lambda f: (f.kind, f.key))
+        # Порядок важен: при усечении блока выживают ПЕРВЫЕ строки.
+        # Дефект, который это закрывает: алфавитная сортировка (kind, key)
+        # сохраняла случайные цели — при 300 целях выживало 17 произвольных.
+        # Теперь первыми идут самые значимые: часто упоминаемые и свежие.
+        anchors.sort(
+            key=lambda f: (
+                f.seen_count,                              # чаще вспоминали
+                f.weight(self.ledger.current_turn),        # свежее и весомее
+            ),
+            reverse=True,
+        )
 
         parts: list[str] = []
         if anchors:
