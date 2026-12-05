@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -202,6 +203,52 @@ def extract_errors(text: str) -> list[AddressedFact]:
                 kind="error",
                 key=snippet[:80],
                 content=snippet,
+            )
+        )
+    return out
+
+
+def extract_tool_calls(tool_calls: list | None) -> list[AddressedFact]:
+    """Извлечь действия модели из структурного поля tool_calls.
+
+    Дефект, который это закрывает: вызов инструмента лежит в отдельном
+    поле сообщения, а в content часто пусто. Экстрактор видел пустую
+    строку и извлекал 0 фактов — команда терялась полностью.
+    Замер: ход с pytest tests/test_auth.py дал 0 фактов, и после сброса
+    окна модель не знала, что сама запускала тест.
+    """
+    out: list[AddressedFact] = []
+    if not tool_calls:
+        return out
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") or {}
+        name = str(fn.get("name", ""))
+        raw_args = fn.get("arguments", "")
+        if isinstance(raw_args, dict):
+            raw_args = json.dumps(raw_args, ensure_ascii=False)
+        # Достаём команду, если она есть в аргументах.
+        cmd = ""
+        try:
+            parsed = json.loads(raw_args) if raw_args else {}
+            if isinstance(parsed, dict):
+                for k in ("command", "cmd", "script", "code"):
+                    if isinstance(parsed.get(k), str):
+                        cmd = parsed[k].strip()
+                        break
+        except (json.JSONDecodeError, TypeError):
+            cmd = ""
+        if not cmd:
+            cmd = str(raw_args)[:200]
+        if not cmd:
+            continue
+        out.append(
+            AddressedFact(
+                kind="tool",
+                key=cmd[:80],
+                content=f"{name}: {cmd[:280]}" if name else cmd[:300],
+                source="model_action",
             )
         )
     return out
@@ -448,9 +495,14 @@ def extract(
     text: str,
     default_file: str | None = None,
     role: str = "user",
+    tool_calls: list | None = None,
 ) -> Extracted:
     """Полный детерминированный проход по одному сообщению/выводу."""
     facts: list[AddressedFact] = []
+    # Действия модели живут в структурном поле, а не в тексте.
+    # Без этой строки команда терялась полностью (замер: 0 фактов на ход
+    # с pytest), и после сброса окна модель не знала, что уже пробовала.
+    facts += extract_tool_calls(tool_calls)
     facts += extract_paths(text)
     facts += extract_symbols(text, default_file=default_file)
     facts += extract_errors(text)
@@ -471,7 +523,11 @@ def extract(
         "function": "tool_output",
     }.get(role, "unknown")
     for f in facts:
-        f.source = source
+        # Не затирать уже установленный источник: действие модели приходит
+        # из extract_tool_calls с source="model_action", и присваивание
+        # по роли превращало его в model_said (проверено: терялось).
+        if f.source == "unknown":
+            f.source = source
 
     signals = {
         "role": role,

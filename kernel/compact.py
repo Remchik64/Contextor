@@ -78,6 +78,10 @@ class Compactor:
         self.contradictions_found = 0
         self.dedup_merges = 0
         self.summaries_created = 0
+        # Сколько успешных исходов записано. Нужно для проверки, что история
+        # успехов ведётся, а не только провалов (модель не должна повторять
+        # то, что уже сработало).
+        self.successes_recorded = 0
 
     # ── блок памяти ──────────────────────────────────────────
 
@@ -142,6 +146,17 @@ class Compactor:
                 # Проверено тестом: в блоке был только ключ «note summary turn 10».
                 if f.kind == "note":
                     parts.append(f"- {f.kind}: {f.content}")
+                elif f.source == "model_action":
+                    # История собственных попыток модели: без неё после сброса
+                    # окна она не знает, что уже пробовала и чем кончилось.
+                    # Формат однострочный — бюджет 8-16K не резиновый.
+                    mark = {"ok": "успех", "fail": "провал"}.get(f.outcome, "?")
+                    if f.attempts > 1:
+                        parts.append(
+                            f"- действие {loc} (попыток: {f.attempts}, последняя — {mark})"
+                        )
+                    else:
+                        parts.append(f"- действие {loc} ({mark})")
                 elif f.after:
                     # Связь видна модели: «этот провал после той правки».
                     # Без рендера связь существовала бы в ledger, но не
@@ -330,9 +345,19 @@ class Compactor:
         """
         self.ledger.current_turn = max(self.ledger.current_turn, turn)
         text = str(message.get("content", ""))
-        if not text:
+        # Ранний выход допустим только когда нет и tool_calls: при вызове
+        # инструмента content пуст, а действие лежит в структурном поле.
+        # Дефект: ход с pytest отбрасывался здесь и давал 0 фактов.
+        if not text and not message.get("tool_calls"):
             return 0
-        res = ex.extract(text, role=message.get("role", "user"))
+        # tool_calls — структурное поле: вызов инструмента часто лежит там,
+        # а content пуст. Без передачи ход с pytest давал 0 фактов, и после
+        # сброса окна модель не знала, что уже пробовала (проверено).
+        res = ex.extract(
+            text,
+            role=message.get("role", "user"),
+            tool_calls=message.get("tool_calls"),
+        )
         for fact in res.facts:
             # Дедуп: только для goal/contract/note и только если не пришёл
             # через действие (иначе можно склеить разные задачи).
@@ -368,6 +393,24 @@ class Compactor:
             # «exit code: 1» из текста модели тоже считался провалом, и
             # ядро сохраняло утверждение модели как проверенный факт.
             # Правило: источник истины — исполнение, а не утверждение.
+            # Исход попытки записывается на САМО действие модели:
+            # «пробовал 3 раза, все провалились» — это знание, а не деталь.
+            # Правило: источник истины — исполнение, а не утверждение.
+            if fact.source == "tool_output" and fact.kind in {"error", "tool"}:
+                last_action = self._last_action()
+                if last_action is not None:
+                    if self._looks_like_failure(fact):
+                        last_action.outcome = "fail"
+                        fact.after = f"{last_action.kind}:{last_action.key}"
+                    elif self._looks_like_success(fact):
+                        last_action.outcome = "ok"
+                        self.successes_recorded += 1
+                    # replace, а не upsert: запись исхода — это обновление
+                    # уже случившейся попытки, а не новая попытка.
+                    # Дефект: два запуска давали attempts=4 (каждый исход
+                    # через upsert считался ещё одной попыткой).
+                    self.ledger.replace(last_action)
+
             if (
                 fact.kind in {"error", "tool"}
                 and self._looks_like_failure(fact)
@@ -387,6 +430,32 @@ class Compactor:
         if fact.key.startswith("exit="):
             return not fact.key.startswith("exit=0")
         return False
+
+    def _last_action(self) -> AddressedFact | None:
+        """Последнее действие самой модели (tool_calls).
+
+        Нужно, чтобы записать на него исход: «запускала pytest → упало».
+        Берём именно model_action, а не любую правку файла: исход должен
+        относиться к команде, а не к упомянутому рядом пути.
+        """
+        actions = [
+            f for f in self.ledger.all() if f.source == "model_action"
+        ]
+        if not actions:
+            return None
+        actions.sort(key=lambda f: (f.last_turn, f.seen_count), reverse=True)
+        return actions[0]
+
+    @staticmethod
+    def _looks_like_success(fact: AddressedFact) -> bool:
+        """Успех: явный exit=0 или слово о прохождении."""
+        if fact.key.startswith("exit=0"):
+            return True
+        text = (fact.key + " " + fact.content).lower()
+        return any(
+            m in text
+            for m in ("passed", "all tests pass", "успешно", "прошли", "ok", "success")
+        )
 
     def _last_edited(self) -> AddressedFact | None:
         """Последний файл/символ, с которым работали (has_action)."""

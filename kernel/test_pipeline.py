@@ -661,5 +661,116 @@ class TestProvenance(unittest.TestCase):
         self.assertIn("сказано", block, "утверждение модели не помечено в промпте")
 
 
+class TestActionHistory(unittest.TestCase):
+    """История собственных попыток модели: что она делала и чем кончилось.
+
+    Дефект: вызов инструмента лежит в tool_calls, а content пуст.
+    Экстрактор видел пустую строку, и после сброса окна модель не знала,
+    что уже пробовала — повторяла провал снова и снова.
+    """
+
+    def setUp(self) -> None:
+        self.counter = HeuristicCounter()
+        self.budget = BudgetManager(
+            self.counter, Budget(num_ctx=8192, reserve_out=2048)
+        )
+        self.ledger = Ledger(max_tokens=10_000)
+        self.compactor = Compactor(self.ledger, self.budget, block_tokens=400)
+
+    def _action(self, cmd: str) -> dict:
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "1",
+                    "type": "function",
+                    "function": {
+                        "name": "terminal",
+                        "arguments": f'{{"command": "{cmd}"}}',
+                    },
+                }
+            ],
+        }
+
+    def test_action_extracted_from_tool_calls(self):
+        """Действие модели обязано попасть в память из tool_calls."""
+        n = self.compactor.ingest(self._action("pytest tests/test_auth.py"), turn=1)
+        self.assertGreater(n, 0, "вызов инструмента не дал ни одного факта")
+
+        actions = [f for f in self.ledger.all() if f.source == "model_action"]
+        self.assertTrue(actions, "действие модели не сохранено")
+        self.assertIn("pytest", actions[0].key)
+
+    def test_attempts_count_repeats(self):
+        """Повтор одного действия увеличивает счётчик попыток."""
+        for t in (1, 3, 5):
+            self.compactor.ingest(self._action("pytest tests/test_auth.py"), turn=t)
+
+        actions = [f for f in self.ledger.all() if f.source == "model_action"]
+        self.assertTrue(actions)
+        self.assertEqual(
+            actions[0].attempts, 3, f"попыток {actions[0].attempts}, ожидалось 3"
+        )
+
+    def test_outcome_fail_then_ok(self):
+        """Исход записывается на действие: провал, затем успех."""
+        self.compactor.ingest(self._action("pytest tests/test_auth.py"), turn=1)
+        self.compactor.ingest(
+            {"role": "tool", "content": "FAILED exit code: 1"}, turn=2
+        )
+        actions = [f for f in self.ledger.all() if f.source == "model_action"]
+        self.assertEqual(actions[0].outcome, "fail", "провал не записан на действие")
+
+        self.compactor.ingest(self._action("pytest tests/test_auth.py"), turn=3)
+        self.compactor.ingest(
+            {"role": "tool", "content": "all tests passed exit code: 0"}, turn=4
+        )
+        actions = [f for f in self.ledger.all() if f.source == "model_action"]
+        self.assertEqual(actions[0].outcome, "ok", "успех не записан на действие")
+
+    def test_outcome_write_does_not_inflate_attempts(self):
+        """Запись исхода не считается новой попыткой."""
+        self.compactor.ingest(self._action("pytest tests/x.py"), turn=1)
+        self.compactor.ingest({"role": "tool", "content": "FAILED exit code: 1"}, turn=2)
+
+        actions = [f for f in self.ledger.all() if f.source == "model_action"]
+        self.assertEqual(
+            actions[0].attempts, 1, "запись исхода завысила число попыток"
+        )
+
+    def test_history_reaches_prompt(self):
+        """Модель видит свои попытки и исход после сброса окна."""
+        for t in (1, 3):
+            self.compactor.ingest(self._action("pytest tests/test_auth.py"), turn=t)
+            self.compactor.ingest(
+                {"role": "tool", "content": "FAILED exit code: 1"}, turn=t + 1
+            )
+
+        block = self.compactor.build_block()
+        self.assertIn("попыток", block, "история попыток не дошла до промпта")
+        self.assertIn("провал", block, "исход попытки не виден модели")
+
+    def test_history_survives_restart(self):
+        """Попытки и исход переживают рестарт."""
+        import tempfile
+        from pathlib import Path
+        from .store import Store
+
+        for t in (1, 3):
+            self.compactor.ingest(self._action("pytest tests/x.py"), turn=t)
+        self.compactor.ingest({"role": "tool", "content": "FAILED exit code: 1"}, turn=4)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Store(Path(td) / "ledger.json")
+            store.save_snapshot(self.ledger)
+            restored = store.load(max_tokens=10_000)
+
+        actions = [f for f in restored.all() if f.source == "model_action"]
+        self.assertTrue(actions, "действие потеряно при рестарте")
+        self.assertEqual(actions[0].attempts, 2, "попытки потеряны при рестарте")
+        self.assertEqual(actions[0].outcome, "fail", "исход потерян при рестарте")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
