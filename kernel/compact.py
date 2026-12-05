@@ -131,8 +131,10 @@ class Compactor:
         others = [f for f in self.ledger.all() if not f.is_anchor]
         significant = [f for f in others if f.has_action or f.seen_count > 1]
         minor = [f for f in others if not (f.has_action or f.seen_count > 1)]
+        # Провалы важнее успехов при равной релевантности: повторять
+        # неудачу дороже, чем успех. Ключ отсортирован: провал выше.
         for lst in (significant, minor):
-            lst.sort(key=lambda f: f.weight(self.ledger.current_turn), reverse=True)
+            lst.sort(key=self._urgency, reverse=True)
         addresses = significant + minor
 
         if addresses:
@@ -277,6 +279,19 @@ class Compactor:
             new_prefix = prefix
         return new_prefix, list(messages)
 
+    def _urgency(self, f: AddressedFact) -> tuple:
+        """Ключ сортировки: провал важнее успеха при равной релевантности.
+
+        Почему так: повторение неудачи дороже повторения успеха. Если
+        модель после сброса окна видит «пробовал — сработало», она может
+        просто не повторять. А если видит успех выше провала, то с большой
+        вероятностью повторит именно провал.
+
+        Порядок: провал (2) > неизвестно (1) > успех (0), затем вес.
+        """
+        rank = {"fail": 2, "unknown": 1, "ok": 0}.get(f.outcome, 1)
+        return (rank, f.weight(self.ledger.current_turn), f.seen_count)
+
     def _recall_cold(self, query: str) -> list[AddressedFact]:
         """Найти забытые факты по вопросу. Гибрид, а с без модели — подстрока.
 
@@ -306,7 +321,8 @@ class Compactor:
             if q in (f.key + " " + (f.file or "") + " " + f.content).lower()
             or any(t in f.key.lower() for t in q.split() if len(t) >= 3)
         ]
-        hits.sort(key=lambda f: f.weight(self.ledger.current_turn), reverse=True)
+        # То же правило и в откате: провал важнее успеха.
+        hits.sort(key=self._urgency, reverse=True)
         return hits
 
     def _find_related_decision(

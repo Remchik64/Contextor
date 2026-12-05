@@ -772,5 +772,71 @@ class TestActionHistory(unittest.TestCase):
         self.assertEqual(actions[0].outcome, "fail", "исход потерян при рестарте")
 
 
+class TestFailurePriority(unittest.TestCase):
+    """Провал важнее успеха при равной релевантности.
+
+    Почему: повторение неудачи дороже повторения успеха. Если модель
+    после сброса окна видит успех выше провала, она с большой вероятностью
+    повторит именно провал.
+    """
+
+    def setUp(self) -> None:
+        self.counter = HeuristicCounter()
+        self.budget = BudgetManager(
+            self.counter, Budget(num_ctx=4096, reserve_out=1024)
+        )
+
+    def _pair(self, max_tokens: int):
+        ledger = Ledger(max_tokens=max_tokens)
+        compactor = Compactor(ledger, self.budget, block_tokens=400)
+        ledger.upsert(
+            AddressedFact(
+                kind="tool",
+                key="pytest tests/test_auth.py",
+                content="тест авторизации",
+                source="model_action",
+                outcome="fail",
+                attempts=3,
+                first_turn=1,
+            )
+        )
+        ledger.upsert(
+            AddressedFact(
+                kind="tool",
+                key="pytest tests/test_db.py",
+                content="тест базы данных",
+                source="model_action",
+                outcome="ok",
+                attempts=1,
+                first_turn=2,
+            )
+        )
+        return ledger, compactor
+
+    def test_fail_ranks_above_ok_in_block(self):
+        """В блоке провал идёт выше успеха."""
+        _ledger, compactor = self._pair(max_tokens=10_000)
+        block = compactor.build_block()
+        fail_pos = block.find("test_auth")
+        ok_pos = block.find("test_db")
+        self.assertGreater(fail_pos, -1, "провал не попал в блок")
+        self.assertGreater(ok_pos, -1, "успех не попал в блок")
+        self.assertLess(
+            fail_pos, ok_pos, "успех оказался выше провала — модель повторит неудачу"
+        )
+
+    def test_fail_ranks_above_ok_in_cold_search(self):
+        """В поиске по холодному слою провал тоже первый."""
+        ledger, compactor = self._pair(max_tokens=3)
+        ledger.evict()
+        self.assertEqual(len(ledger.cold), 2, "оба действия должны быть в cold")
+
+        found = compactor._recall_cold("тест")
+        self.assertTrue(found, "поиск не нашёл ничего")
+        self.assertEqual(
+            found[0].outcome, "fail", "в поиске успех выше провала"
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
