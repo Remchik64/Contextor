@@ -52,6 +52,14 @@ class AddressedFact:
     # Дефект, который это закрывает: правка файла и падение теста лежали
     # в памяти отдельно, и модель не видела, что тест ломает именно она.
     after: str = ""
+    # Откуда взят факт. Дефект, который это закрывает: ядро сохраняло
+    # «exit code: 1» из ТЕКСТА модели как будто видело реальный прогон.
+    # Память, которая признаёт свою неуверенность, ценнее уверенной и лгущей.
+    #   user_said     — пользователь написал (намерение, не факт исполнения)
+    #   model_said    — модель утверждает (может ошибаться или выдумать)
+    #   tool_output   — вывод инструмента в диалоге (близко к истине)
+    #   file_diff     — реальное изменение на диске (истина)
+    source: str = "unknown"
 
     def __post_init__(self) -> None:
         if not self.digest:
@@ -136,6 +144,22 @@ class Ledger:
         # он не становится шумом при следующем простом упоминании.
         if fact.has_action:
             existing.has_action = True
+        # Источник только повышается, никогда не понижается.
+        # Дефект, который это закрывает: реальный вывод инструмента сливался
+        # в существующий факт «сказано моделью», и подтверждение терялось —
+        # память продолжала считать провал утверждением, а не фактом.
+        _SOURCE_RANK = {
+            "unknown": 0,
+            "user_said": 1,
+            "system_said": 1,
+            "model_said": 2,
+            "tool_output": 3,
+            "file_diff": 4,
+        }
+        if _SOURCE_RANK.get(fact.source, 0) > _SOURCE_RANK.get(existing.source, 0):
+            existing.source = fact.source
+        if fact.after and not existing.after:
+            existing.after = fact.after
         changed = existing.merge_content(fact.content)
         if fact.lines is not None:
             existing.lines = fact.lines

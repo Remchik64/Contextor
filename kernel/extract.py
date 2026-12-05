@@ -460,8 +460,22 @@ def extract(
     facts += extract_reminders(text)
     facts += extract_statements(text)
 
+    # Источник факта: роль сообщения определяет степень доверия.
+    # Дефект, который это закрывает: «exit code: 1» из ТЕКСТА модели
+    # сохранялось как будто ядро видело реальный прогон теста.
+    source = {
+        "user": "user_said",
+        "assistant": "model_said",
+        "system": "system_said",
+        "tool": "tool_output",
+        "function": "tool_output",
+    }.get(role, "unknown")
+    for f in facts:
+        f.source = source
+
     signals = {
         "role": role,
+        "source": source,
         "chars": len(text),
         "has_code": bool(_SYMBOL_RE.search(text)),
         "has_error": any(f.kind == "error" for f in facts),

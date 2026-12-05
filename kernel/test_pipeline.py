@@ -546,5 +546,120 @@ class TestFailureFeedback(unittest.TestCase):
         self.assertNotIn("exit=0 ← после", block, "успех помечен как провал")
 
 
+class TestProvenance(unittest.TestCase):
+    """Источник факта: память не должна выдавать сказанное за проверенное.
+
+    Дефект: «exit code: 1» из ТЕКСТА модели сохранялось как будто ядро
+    видело реальный прогон, и связывалось с правкой как факт.
+    """
+
+    def setUp(self) -> None:
+        self.counter = HeuristicCounter()
+        self.budget = BudgetManager(
+            self.counter, Budget(num_ctx=4096, reserve_out=1024)
+        )
+        self.ledger = Ledger(max_tokens=10_000)
+        self.compactor = Compactor(self.ledger, self.budget, block_tokens=500)
+
+    def _ingest(self, role: str, text: str, turn: int) -> None:
+        self.compactor.ingest({"role": role, "content": text}, turn=turn)
+
+    def test_model_claim_is_not_linked(self):
+        """Утверждение модели о провале не привязывается к правке."""
+        self._ingest("assistant", "Правлю src/auth.py", 1)
+        self._ingest("assistant", "тест упал, exit code: 1", 2)
+
+        linked = [f for f in self.ledger.all() if f.after]
+        self.assertEqual(
+            linked, [], "утверждение модели сохранено как подтверждённый провал"
+        )
+
+    def test_tool_output_is_linked(self):
+        """Реальный вывод инструмента — привязывается."""
+        self._ingest("assistant", "Правлю src/auth.py", 1)
+        self._ingest("tool", "FAILED test exit code: 1", 2)
+
+        linked = [f for f in self.ledger.all() if f.after]
+        self.assertTrue(linked, "реальный вывод инструмента не связан с правкой")
+        self.assertIn("src/auth.py", linked[0].after)
+
+    def test_source_is_set_by_role(self):
+        """Роль сообщения определяет источник факта."""
+        self._ingest("user", "Исправь src/auth.py", 1)
+        sources = {f.source for f in self.ledger.all()}
+        self.assertIn("user_said", sources, "источник не проставлен")
+
+        self._ingest("tool", "exit code: 1", 2)
+        sources = {f.source for f in self.ledger.all()}
+        self.assertIn("tool_output", sources, "вывод инструмента не помечен")
+
+    def test_source_survives_restart(self):
+        """Источник переживает рестарт (как after)."""
+        import tempfile
+        from pathlib import Path
+        from .store import Store
+
+        self._ingest("tool", "FAILED test exit code: 1", 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Store(Path(td) / "ledger.json")
+            store.save_snapshot(self.ledger)
+            restored = store.load(max_tokens=10_000)
+
+        sources = {f.source for f in restored.all()}
+        self.assertIn("tool_output", sources, "источник потерян при рестарте")
+        self.assertNotIn("unknown", sources, "источник сбросился в unknown")
+
+    def test_confirmation_upgrades_source(self):
+        """Реальный вывод повышает источник: сказанное становится подтверждённым.
+
+        Дефект: вывод инструмента сливался в существующий факт «сказано
+        моделью», и подтверждение терялось — провал так и оставался
+        утверждением, а связь с правкой не возникала.
+        """
+        self._ingest("assistant", "Правлю src/auth.py", 1)
+        self._ingest("assistant", "наверное exit code: 1", 2)
+
+        claims = [f for f in self.ledger.all() if f.key.startswith("exit=1")]
+        self.assertTrue(claims)
+        self.assertEqual(claims[0].source, "model_said")
+        self.assertEqual(claims[0].after, "", "связь до подтверждения не должна быть")
+
+        self._ingest("tool", "FAILED test exit code: 1", 3)
+
+        confirmed = [f for f in self.ledger.all() if f.key.startswith("exit=1")]
+        self.assertEqual(len(confirmed), 1, "подтверждение создало дубль вместо слияния")
+        self.assertEqual(
+            confirmed[0].source, "tool_output", "источник не повысился при подтверждении"
+        )
+        self.assertIn(
+            "src/auth.py", confirmed[0].after, "подтверждённый провал не связан с правкой"
+        )
+
+    def test_source_never_downgrades(self):
+        """Источник не понижается: подтверждённое не станет «сказано»."""
+        self._ingest("tool", "FAILED test exit code: 1", 1)
+        self._ingest("assistant", "да, exit code: 1", 2)
+
+        facts = [f for f in self.ledger.all() if f.key.startswith("exit=1")]
+        self.assertTrue(facts)
+        self.assertEqual(
+            facts[0].source, "tool_output", "подтверждение понизилось до утверждения"
+        )
+
+    def test_block_marks_claim_vs_confirmed(self):
+        """В промпте видно, что подтверждено, а что сказано."""
+        self._ingest("assistant", "Правлю src/auth.py", 1)
+        self._ingest("tool", "FAILED test exit code: 1", 2)
+        block = self.compactor.build_block()
+        self.assertIn("подтверждено", block, "метка подтверждения не дошла до промпта")
+
+    def test_model_claim_marked_in_block(self):
+        """Провал из текста модели помечен как сказанное."""
+        self._ingest("assistant", "наверное exit code: 1", 1)
+        block = self.compactor.build_block()
+        self.assertIn("сказано", block, "утверждение модели не помечено в промпте")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -146,7 +146,18 @@ class Compactor:
                     # Связь видна модели: «этот провал после той правки».
                     # Без рендера связь существовала бы в ledger, но не
                     # доходила до промпта (класс дефектов, что уже ловили).
-                    parts.append(f"- {f.kind} {loc} ← после {f.after}")
+                    # Источник печатается честно: модель должна отличать
+                    # подтверждённый провал от утверждения в тексте.
+                    if f.source == "tool_output":
+                        parts.append(f"- {f.kind} {loc} ← после {f.after} [подтверждено]")
+                    else:
+                        parts.append(f"- {f.kind} {loc} ← после {f.after} [сказано]")
+                elif f.kind in {"error", "tool"} and f.source == "model_said":
+                    # Провал без связи, но из текста модели — помечаем,
+                    # чтобы он не выглядел проверенным фактом.
+                    parts.append(f"- {f.kind} {loc} [сказано]")
+                elif f.kind in {"error", "tool"} and f.source == "unknown":
+                    parts.append(f"- {f.kind} {loc} [источник неизвестен]")
                 else:
                     parts.append(f"- {f.kind} {loc}")
 
@@ -352,10 +363,16 @@ class Compactor:
                     if answer.is_contradiction:
                         self.contradictions_found += 1
                     continue
-            # Обратная связь «правка → результат»: ошибка или провал
-            # привязываются к последней правке файла. Без этого модель
-            # видела правку и падение теста как два несвязанных факта.
-            if fact.kind in {"error", "tool"} and self._looks_like_failure(fact):
+            # Обратная связь «правка → результат»: связываем ТОЛЬКО
+            # реальный вывод инструмента. Дефект, который это закрывает:
+            # «exit code: 1» из текста модели тоже считался провалом, и
+            # ядро сохраняло утверждение модели как проверенный факт.
+            # Правило: источник истины — исполнение, а не утверждение.
+            if (
+                fact.kind in {"error", "tool"}
+                and self._looks_like_failure(fact)
+                and fact.source == "tool_output"
+            ):
                 edited = self._last_edited()
                 if edited is not None:
                     fact.after = f"{edited.kind}:{edited.key}"
