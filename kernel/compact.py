@@ -289,8 +289,17 @@ class Compactor:
 
         Порядок: провал (2) > неизвестно (1) > успех (0), затем вес.
         """
+        # Группировка для читаемости: сначала действие модели, затем его
+        # результаты, затем всё остальное. Без этого провал печатался ВЫШЕ
+        # самого действия, и модель читала следствие раньше причины.
+        if f.source == "model_action":
+            group = 2
+        elif f.after:
+            group = 1
+        else:
+            group = 0
         rank = {"fail": 2, "unknown": 1, "ok": 0}.get(f.outcome, 1)
-        return (rank, f.weight(self.ledger.current_turn), f.seen_count)
+        return (group, rank, f.weight(self.ledger.current_turn), f.seen_count)
 
     def _recall_cold(self, query: str) -> list[AddressedFact]:
         """Найти забытые факты по вопросу. Гибрид, а с без модели — подстрока.
